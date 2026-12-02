@@ -1,0 +1,203 @@
+import serial
+import struct
+import time
+
+# ===== 사용자 설정 =====
+PORT = "/dev/ttyUSB0"
+BAUDRATE = 115200
+SLAVE_ID = 0
+
+# 드라이버 설정 분해능과 일치해야 함
+PULSE_PER_REV = 10000
+RPM = 30
+
+# ===== CRC16 =====
+def crc16(data):
+    crc = 0x0000
+
+    for byte in data:
+        crc ^= byte
+
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+
+    return crc & 0xFFFF
+
+
+# ===== 통신 프레임 생성 =====
+def make_frame(command, data=b""):
+    payload = bytes([SLAVE_ID, command]) + data
+    payload += struct.pack("<H", crc16(payload))
+
+    # Byte Stuffing
+    payload = payload.replace(b"\xAA", b"\xAA\xAA")
+
+    return b"\xAA\xCC" + payload + b"\xAA\xEE"
+
+
+# ===== 응답 수신 =====
+def receive_frame():
+    deadline = time.monotonic() + 1.0
+    started = False
+    escaped = False
+    payload = bytearray()
+
+    while time.monotonic() < deadline:
+        raw = ser.read(1)
+
+        if not raw:
+            continue
+
+        byte = raw[0]
+
+        if escaped:
+            escaped = False
+
+            if byte == 0xCC:
+                started = True
+                payload.clear()
+
+            elif byte == 0xAA and started:
+                payload.append(0xAA)
+
+            elif byte == 0xEE and started:
+                return bytes(payload)
+
+            else:
+                started = False
+
+        elif byte == 0xAA:
+            escaped = True
+
+        elif started:
+            payload.append(byte)
+
+    raise TimeoutError("드라이버 응답 없음")
+
+
+# ===== 명령 전송 및 응답 검사 =====
+def send_command(command, data=b""):
+    packet = make_frame(command, data)
+
+    ser.reset_input_buffer()
+    ser.write(packet)
+    ser.flush()
+
+    print("TX:", packet.hex(" "))
+
+    response = receive_frame()
+    print("RX:", response.hex(" "))
+
+    if len(response) < 5:
+        raise RuntimeError("응답 길이 오류")
+
+    received_crc = int.from_bytes(
+        response[-2:], "little"
+    )
+
+    if crc16(response[:-2]) != received_crc:
+        raise RuntimeError("CRC 오류")
+
+    if response[0] != SLAVE_ID:
+        raise RuntimeError("Slave ID 불일치")
+
+    if response[1] != command:
+        raise RuntimeError("명령 코드 불일치")
+
+    if response[2] != 0:
+        raise RuntimeError(
+            f"드라이버 오류: 0x{response[2]:02X}"
+        )
+
+    return response[3:-2]
+
+
+# ===== Servo ON/OFF =====
+def servo_on():
+    send_command(0x2A, b"\x01")
+    time.sleep(1)
+    print("Servo ON 명령 성공")
+
+
+def servo_off():
+    send_command(0x2A, b"\x00")
+    print("Servo OFF 명령 성공")
+
+
+# ===== 상대 위치 이동 =====
+def move_relative(angle, rpm):
+    if not 0 < rpm <= 30:
+        raise ValueError("초기 시험은 30 RPM 이하")
+
+    if not 0 < abs(angle) <= 90:
+        raise ValueError("초기 시험은 90도 이하")
+
+    pulses = round(angle / 360 * PULSE_PER_REV)
+    speed = round(rpm / 60 * PULSE_PER_REV)
+
+    data = struct.pack("<iI", pulses, speed)
+
+    send_command(0x35, data)
+
+    print(f"이동 명령: {angle} deg / {rpm} RPM")
+
+
+# ===== 메인 프로그램 =====
+if __name__ == "__main__":
+
+    # 제조사 예제 프레임과 CRC 확인
+    assert make_frame(0x2A, b"\x01") == bytes.fromhex(
+        "AA CC 00 2A 01 AF 60 AA EE"
+    ) if SLAVE_ID == 0 else True
+
+    with serial.Serial(
+        port=PORT,
+        baudrate=BAUDRATE,
+        bytesize=8,
+        parity=serial.PARITY_NONE,
+        stopbits=1,
+        timeout=0.05,
+        write_timeout=1
+    ) as ser:
+
+        print("RS485 포트 연결 완료")
+
+        while True:
+            print("\n===== Ezi-SERVO TEST =====")
+            print("1 : Servo ON")
+            print("2 : 정방향 90도 회전")
+            print("3 : 역방향 90도 회전")
+            print("4 : Servo OFF")
+            print("0 : 프로그램 종료")
+
+            cmd = input("명령 입력: ")
+
+            try:
+                if cmd == "1":
+                    servo_on()
+
+                elif cmd == "2":
+                    move_relative(90, RPM)
+
+                elif cmd == "3":
+                    move_relative(-90, RPM)
+
+                elif cmd == "4":
+                    servo_off()
+
+                elif cmd == "0":
+                    break
+
+                else:
+                    print("잘못된 명령입니다.")
+
+            except Exception as e:
+                print("오류:", e)
+                print("추가 명령 중단. 장비 상태 확인 필요.")
+                break
+
+        print("프로그램 종료")
+        print("Servo 상태는 장비에서 직접 확인하세요.")
