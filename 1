@@ -1,0 +1,231 @@
+"""Home, park, record, replay, or test a single drive over RS-485 on Pi."""
+
+import argparse
+import json
+import logging
+import math
+import struct
+import tempfile
+import tomllib
+from pathlib import Path
+from time import monotonic, sleep
+
+from .drive_status import OUTPUT_ALARM, OUTPUT_ORIGIN_SEARCH_OK, _exchange, query_status
+from .robot import RobotError
+
+HOME = 0x33
+MOVE_ABSOLUTE = 0x34
+OUTPUT_IN_POSITION = 0x02
+OUTPUT_MOVING = 0x08
+OUTPUT_SERVO_READY = 0x200
+INPUT_ESTOP = 0x00200000
+AXES = {"x", "y", "z"}
+MIN_PULSE = -(2**31)
+MAX_PULSE = 2**31 - 1
+
+
+def integer(settings: dict, key: str, minimum: int, maximum: int) -> int:
+    value = settings[key]
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{key} must be an integer in [{minimum}, {maximum}]")
+    return value
+
+
+def duration(settings: dict, key: str) -> float:
+    value = settings[key]
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{key} must be positive and finite")
+    return float(value)
+
+
+def run(port, settings: dict, operation: str, point_file: Path | None = None, *,
+        test_axis: str | None = None, target_pulse: int | None = None) -> None:
+    axes = settings["axes"]
+    selected_axes = sorted(AXES)
+    if operation == "motor-test":
+        if test_axis not in AXES:
+            raise ValueError("Select one test axis")
+        selected_axes = [test_axis]
+    drive_ids = {axis: integer(axes[axis], "drive_id", 0, 15) for axis in selected_axes}
+    if len(set(drive_ids.values())) != len(drive_ids):
+        raise ValueError("Drive IDs must be distinct")
+    io_timeout_s = duration(settings, "io_timeout_s")
+    timeout_keys = {"home": "home_timeout_s", "motor-test": "test_timeout_s"}
+    operation_timeout_s = (io_timeout_s if operation == "teach" else
+                           duration(settings, timeout_keys.get(operation, "park_timeout_s")))
+
+    def read(axis: str, deadline: float) -> tuple[int, int]:
+        remaining_s = deadline - monotonic()
+        if remaining_s <= 0:
+            raise RobotError(f"axis={axis}: operation timeout")
+        inputs, outputs, _, position = query_status(
+            port, drive_ids[axis], min(remaining_s / 2, io_timeout_s)
+        )
+        if monotonic() >= deadline:
+            raise RobotError(f"axis={axis}: operation timeout")
+        if inputs & INPUT_ESTOP or outputs & OUTPUT_ALARM or not outputs & OUTPUT_SERVO_READY:
+            raise RobotError(f"axis={axis}: emergency stop, alarm, or servo not ready")
+        return outputs, position
+
+    def idle_snapshot() -> dict[str, tuple[int, int]]:
+        states = {axis: read(axis, monotonic() + 2 * io_timeout_s) for axis in drive_ids}
+        if any(outputs & OUTPUT_MOVING for outputs, _ in states.values()):
+            raise RobotError("All axes must be stationary")
+        return states
+
+    def execute(axis: str, command: int, payload: bytes, target_pulse: int | None = None,
+                tolerance_pulse: int = 0) -> None:
+        deadline = monotonic() + operation_timeout_s
+        try:
+            _exchange(port, drive_ids[axis], command, 0,
+                      min(io_timeout_s, operation_timeout_s), payload)
+            logging.info("stage=%s axis=%s command=0x%02X accepted", operation, axis, command)
+            while True:
+                outputs, position = read(axis, deadline)
+                homed = bool(outputs & OUTPUT_ORIGIN_SEARCH_OK)
+                if target_pulse is not None and not homed:
+                    raise RobotError("Axis lost its origin reference")
+                reached = target_pulse is None or (
+                    outputs & OUTPUT_IN_POSITION and abs(position - target_pulse) <= tolerance_pulse
+                )
+                if homed and reached and not outputs & OUTPUT_MOVING:
+                    logging.info("stage=%s axis=%s command=0x%02X completed position_pulse=%s",
+                                 operation, axis, command, position)
+                    return
+                sleep(min(0.02, max(0.0, deadline - monotonic())))
+        except RobotError as exc:
+            raise RobotError(f"stage={operation} axis={axis} command=0x{command:02X}: {exc}") from exc
+
+    if operation == "motor-test":
+        config = axes[test_axis]
+        lower = integer(config, "min_pulse", MIN_PULSE, MAX_PULSE)
+        upper = integer(config, "max_pulse", lower, MAX_PULSE)
+        target = integer({"target_pulse": target_pulse}, "target_pulse", lower, upper)
+        speed = integer(config, "test_speed_pps", 1, 2**32 - 1)
+        tolerance = integer(config, "tolerance_pulse", 0, MAX_PULSE)
+        max_step = integer(config, "test_max_step_pulse", 1, MAX_PULSE)
+        outputs, position = idle_snapshot()[test_axis]
+        if not outputs & OUTPUT_ORIGIN_SEARCH_OK or not lower <= position <= upper:
+            raise RobotError(f"axis={test_axis}: origin unconfirmed or position outside limits")
+        if not outputs & OUTPUT_IN_POSITION:
+            raise RobotError(f"axis={test_axis}: drive has not settled")
+        step = abs(target - position)
+        if step > max_step:
+            raise RobotError(f"axis={test_axis}: move exceeds test_max_step_pulse")
+        if step <= tolerance:
+            raise RobotError(f"axis={test_axis}: target is already within tolerance")
+        execute(test_axis, MOVE_ABSOLUTE, struct.pack("<iI", target, speed), target, tolerance)
+    elif operation == "home":
+        order = settings["home_order"]
+        if not isinstance(order, list) or len(order) != 3 or set(order) != AXES:
+            raise ValueError("home_order must list x, y, z exactly once in the verified order")
+        for axis in order:
+            states = idle_snapshot()
+            if not states[axis][0] & OUTPUT_ORIGIN_SEARCH_OK:
+                execute(axis, HOME, b"")
+    else:
+        limits = {axis: (integer(config, "min_pulse", MIN_PULSE, MAX_PULSE),
+                         integer(config, "max_pulse", MIN_PULSE, MAX_PULSE))
+                  for axis, config in axes.items() if axis in AXES}
+        speeds = {axis: integer(axes[axis], "park_speed_pps", 1, 2**32 - 1) for axis in drive_ids}
+        tolerances = {axis: integer(axes[axis], "tolerance_pulse", 0, MAX_PULSE) for axis in drive_ids}
+        if operation in {"teach", "replay"} and point_file is None:
+            raise ValueError("A teaching point file is required")
+
+        def referenced_snapshot() -> dict[str, tuple[int, int]]:
+            states = idle_snapshot()
+            for axis, (outputs, position) in states.items():
+                lower, upper = limits[axis]
+                if not outputs & OUTPUT_ORIGIN_SEARCH_OK or not lower <= position <= upper:
+                    raise RobotError(f"axis={axis}: origin unconfirmed or position outside limits")
+            return states
+
+        if operation == "teach":
+            first = referenced_snapshot()
+            second = referenced_snapshot()
+            if first != second or any(not flags & OUTPUT_IN_POSITION for flags, _ in second.values()):
+                raise RobotError("Position is not stable; stop all axes before teaching")
+            point = {"drive_ids": drive_ids,
+                     "position_pulse": {axis: state[1] for axis, state in second.items()}}
+            point_file.parent.mkdir(parents=True, exist_ok=True)
+            file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=point_file.parent,
+                                               delete=False)
+            temporary = Path(file.name)
+            try:
+                with file:
+                    json.dump(point, file, indent=2)
+                    file.write("\n")
+                temporary.replace(point_file)
+            finally:
+                temporary.unlink(missing_ok=True)
+            logging.info("Saved %s position_pulse=%s", point_file, point["position_pulse"])
+            return
+
+        if operation == "replay":
+            with point_file.open(encoding="utf-8") as file:
+                point = json.load(file)
+            if point["drive_ids"] != drive_ids:
+                raise ValueError("Saved drive IDs do not match the current axis mapping")
+            targets = {axis: integer(point["position_pulse"], axis, *limits[axis]) for axis in drive_ids}
+        else:
+            targets = {axis: integer(axes[axis], "park_pulse", *limits[axis]) for axis in drive_ids}
+        transfer_y = integer(settings, "transfer_y_pulse", *limits["y"])
+        up_sign = integer(settings, "up_pulse_sign", -1, 1)
+        if up_sign == 0 or up_sign * (transfer_y - targets["y"]) < 0:
+            raise ValueError("Set up_pulse_sign to -1 or 1 and target Y at or below transfer Y")
+
+        for axis, target in (("y", transfer_y), ("x", targets["x"]),
+                             ("z", targets["z"]), ("y", targets["y"])):
+            states = referenced_snapshot()
+            if axis != "y" and abs(states["y"][1] - transfer_y) > tolerances["y"]:
+                raise RobotError("Y is outside transfer height tolerance")
+            outputs, position = states[axis]
+            if not outputs & OUTPUT_IN_POSITION:
+                raise RobotError(f"axis={axis}: drive has not settled")
+            if abs(position - target) > tolerances[axis]:
+                execute(axis, MOVE_ABSOLUTE, struct.pack("<iI", target, speeds[axis]),
+                        target, tolerances[axis])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("home", "park", "teach", "replay", "motor-test"))
+    parser.add_argument("point", nargs="?", choices=("A", "B"))
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--axis", choices=sorted(AXES))
+    parser.add_argument("--target-pulse", type=int)
+    parser.add_argument("--empty-chuck", action="store_true",
+                        help="Confirm that the chuck is empty and the work area is clear")
+    args = parser.parse_args()
+    if (args.operation in {"teach", "replay"}) != (args.point is not None):
+        parser.error("Select A or B for teach or replay only")
+    if args.operation == "motor-test":
+        if args.axis is None or args.target_pulse is None:
+            parser.error("motor-test requires --axis and --target-pulse")
+    elif args.axis is not None or args.target_pulse is not None:
+        parser.error("--axis and --target-pulse are for motor-test only")
+    if args.operation != "teach" and not args.empty_chuck:
+        parser.error("Confirm the chuck is empty and the work area is clear with --empty-chuck")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        with args.config.open("rb") as file:
+            settings = tomllib.load(file)
+        baud = integer(settings, "baud", 1, 2**31 - 1)
+        io_timeout_s = duration(settings, "io_timeout_s")
+        import serial
+
+        with serial.Serial(settings["port"], baud, timeout=io_timeout_s,
+                           write_timeout=io_timeout_s, exclusive=True) as port:
+            port.reset_input_buffer()
+            point_file = args.config.with_name(f"{args.config.stem}.point-{args.point}.json") if args.point else None
+            run(port, settings, args.operation, point_file,
+                test_axis=args.axis, target_pulse=args.target_pulse)
+    except (ImportError, KeyError, TypeError, ValueError, OSError, RobotError) as exc:
+        logging.error("%s: %s", type(exc).__name__, exc)
+        return 1
+    logging.info("stage=%s complete", args.operation)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
